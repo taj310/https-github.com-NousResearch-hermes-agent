@@ -97,7 +97,7 @@ def _get_backend() -> str:
     # tool gateway is configured for Nous subscribers.
     backend_candidates = (
         ("firecrawl", _has_env("FIRECRAWL_API_KEY") or _has_env("FIRECRAWL_API_URL") or _is_tool_gateway_ready()),
-        ("crw", _has_env("CRW_API_KEY") or _has_env("CRW_API_URL")),
+        ("crw", _is_crw_available()),
         ("parallel", _has_env("PARALLEL_API_KEY")),
         ("tavily", _has_env("TAVILY_API_KEY")),
         ("exa", _has_env("EXA_API_KEY")),
@@ -120,7 +120,7 @@ def _is_backend_available(backend: str) -> bool:
     if backend == "tavily":
         return _has_env("TAVILY_API_KEY")
     if backend == "crw":
-        return _has_env("CRW_API_KEY") or _has_env("CRW_API_URL")
+        return _is_crw_available()
     return False
 
 # ─── Firecrawl Client ────────────────────────────────────────────────────────
@@ -367,71 +367,55 @@ def _normalize_tavily_documents(response: dict, fallback_url: str = "") -> List[
     return documents
 
 
-# ─── fastCRW Client ──────────────────────────────────────────────────────────
+# ─── fastCRW Client (via crw Python SDK) ─────────────────────────────────────
 
 _CRW_DEFAULT_URL = "https://fastcrw.com/api"
+_crw_client: Any = None
 
 
-def _crw_request(method: str, endpoint: str, payload: dict = None, timeout: int = 60) -> dict:
-    """Send a request to the fastCRW API.
+def _get_crw_client():
+    """Return a singleton ``CrwClient``.
 
-    Auth is provided via Bearer token in the Authorization header.
-    Uses ``CRW_API_URL`` (self-hosted) or falls back to the cloud API.
-    ``CRW_API_KEY`` is optional for self-hosted instances without auth.
+    Mode selection:
+    - ``CRW_API_URL`` set → HTTP mode to that URL.
+    - ``CRW_API_KEY`` set (no URL) → HTTP mode to cloud (fastcrw.com/api).
+    - Neither set → subprocess mode (auto-downloads crw-mcp binary).
     """
-    api_url = os.getenv("CRW_API_URL", "").strip().rstrip("/") or _CRW_DEFAULT_URL
+    global _crw_client
+    if _crw_client is not None:
+        return _crw_client
+
+    from crw import CrwClient
+
+    api_url = os.getenv("CRW_API_URL", "").strip().rstrip("/")
     api_key = os.getenv("CRW_API_KEY", "").strip()
 
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-
-    url = f"{api_url}/{endpoint.lstrip('/')}"
-    logger.info("fastCRW %s %s", method.upper(), url)
-
-    if method.upper() == "GET":
-        response = httpx.get(url, headers=headers, timeout=timeout)
+    if api_url:
+        _crw_client = CrwClient(api_url=api_url, api_key=api_key or None)
+    elif api_key:
+        _crw_client = CrwClient(api_url=_CRW_DEFAULT_URL, api_key=api_key)
     else:
-        response = httpx.post(url, json=payload or {}, headers=headers, timeout=timeout)
+        # Subprocess mode — no server needed, binary auto-downloaded
+        _crw_client = CrwClient()
 
-    response.raise_for_status()
-    return response.json()
+    return _crw_client
 
 
-def _normalize_crw_search_results(response: dict) -> dict:
-    """Normalize fastCRW ``/v1/search`` response to standard web search format.
+def _is_crw_available() -> bool:
+    """Return True if the CRW backend can be used.
 
-    fastCRW returns ``{success, data: [{url, title, description, ...}]}``.
-    We map to ``{success, data: {web: [{title, url, description, position}]}}``.
+    Available when an API key or URL is configured, or when the crw-mcp
+    binary is reachable (subprocess mode works without any env vars).
     """
-    web_results = []
-    for i, result in enumerate(response.get("data") or []):
-        web_results.append({
-            "title": result.get("title", ""),
-            "url": result.get("url", ""),
-            "description": result.get("description", ""),
-            "position": i + 1,
-        })
-    return {"success": True, "data": {"web": web_results}}
-
-
-def _normalize_crw_scrape_result(response: dict, fallback_url: str) -> dict:
-    """Normalize fastCRW ``/v1/scrape`` response to standard document format.
-
-    fastCRW returns ``{success, data: {markdown, html, metadata: {title, sourceURL, ...}}}``.
-    """
-    data = response.get("data") or {}
-    metadata = data.get("metadata") or {}
-    if not isinstance(metadata, dict):
-        metadata = {}
-    content = data.get("markdown", "") or data.get("html", "") or data.get("plainText", "")
-    return {
-        "url": metadata.get("sourceURL", fallback_url),
-        "title": metadata.get("title", ""),
-        "content": content,
-        "raw_content": content,
-        "metadata": metadata,
-    }
+    if _has_env("CRW_API_KEY") or _has_env("CRW_API_URL"):
+        return True
+    # Check if crw-mcp binary is available for subprocess mode
+    try:
+        from crw._binary import ensure_binary
+        ensure_binary()
+        return True
+    except Exception:
+        return False
 
 
 def _to_plain_object(value: Any) -> Any:
@@ -1192,12 +1176,20 @@ def web_search_tool(query: str, limit: int = 5) -> str:
 
         if backend == "crw":
             logger.info("fastCRW search: '%s' (limit: %d)", query, limit)
-            raw = _crw_request("POST", "v1/search", {
-                "query": query,
-                "limit": min(limit, 100),
-            })
-            response_data = _normalize_crw_search_results(raw)
-            debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
+            client = _get_crw_client()
+            raw_results = client.search(query, limit=min(limit, 100))
+            # Normalize to standard format
+            items = raw_results if isinstance(raw_results, list) else raw_results.get("data") or []
+            web_results = []
+            for i, r in enumerate(items):
+                web_results.append({
+                    "title": r.get("title", ""),
+                    "url": r.get("url", ""),
+                    "description": r.get("description", ""),
+                    "position": i + 1,
+                })
+            response_data = {"success": True, "data": {"web": web_results}}
+            debug_call_data["results_count"] = len(web_results)
             result_json = json.dumps(response_data, indent=2, ensure_ascii=False)
             debug_call_data["final_response_size"] = len(result_json)
             _debug.log_call("web_search_tool", debug_call_data)
@@ -1337,9 +1329,10 @@ async def web_extract_tool(
                 })
                 results = _normalize_tavily_documents(raw, fallback_url=safe_urls[0] if safe_urls else "")
             elif backend == "crw":
-                # ── fastCRW extraction ──
+                # ── fastCRW extraction (via crw SDK) ──
                 results: List[Dict[str, Any]] = []
                 from tools.interrupt import is_interrupted as _is_interrupted
+                client = _get_crw_client()
                 for url in safe_urls:
                     if _is_interrupted():
                         results.append({"url": url, "error": "Interrupted", "title": ""})
@@ -1359,10 +1352,9 @@ async def web_extract_tool(
                     try:
                         logger.info("fastCRW scraping: %s", url)
                         try:
-                            scrape_raw = await asyncio.wait_for(
+                            scrape_data = await asyncio.wait_for(
                                 asyncio.to_thread(
-                                    _crw_request, "POST", "v1/scrape",
-                                    {"url": url, "formats": ["markdown", "html"]},
+                                    client.scrape, url, formats=["markdown", "html"],
                                 ),
                                 timeout=60,
                             )
@@ -1374,7 +1366,18 @@ async def web_extract_tool(
                             })
                             continue
 
-                        doc = _normalize_crw_scrape_result(scrape_raw, url)
+                        # Normalize SDK response
+                        metadata = scrape_data.get("metadata") or {}
+                        if not isinstance(metadata, dict):
+                            metadata = {}
+                        content = scrape_data.get("markdown", "") or scrape_data.get("html", "") or ""
+                        doc = {
+                            "url": metadata.get("sourceURL", url),
+                            "title": metadata.get("title", ""),
+                            "content": content,
+                            "raw_content": content,
+                            "metadata": metadata,
+                        }
 
                         # Re-check final URL after redirect
                         final_url = doc.get("url", url)
@@ -1791,44 +1794,20 @@ async def web_crawl_tool(
                 return tool_error("Interrupted", success=False)
 
             logger.info("fastCRW crawl: %s (depth=%s)", url, depth)
-            start_resp = await asyncio.to_thread(
-                _crw_request, "POST", "v1/crawl",
-                {"url": url, "maxDepth": 2 if depth == "basic" else 5, "maxPages": 5 if depth == "basic" else 20},
+            client = _get_crw_client()
+            max_depth = 2 if depth == "basic" else 5
+            max_pages = 5 if depth == "basic" else 20
+
+            crawl_pages = await asyncio.to_thread(
+                client.crawl, url, max_depth=max_depth, max_pages=max_pages,
+                poll_interval=5.0, timeout=300.0,
             )
-            job_id = start_resp.get("id", "")
-
-            if not job_id:
-                return tool_error("fastCRW crawl failed: no job ID returned")
-
-            # Poll for completion (max 5 minutes)
-            status = ""
-            status_resp: dict = {}
-            for _ in range(60):
-                await asyncio.sleep(5)
-                if _is_int():
-                    return tool_error("Interrupted", success=False)
-                try:
-                    status_resp = await asyncio.to_thread(
-                        _crw_request, "GET", f"v1/crawl/{job_id}", timeout=30,
-                    )
-                except Exception as poll_err:
-                    logger.debug("fastCRW crawl poll error: %s", poll_err)
-                    continue
-                status = status_resp.get("status", "")
-                if status in ("completed", "failed"):
-                    break
-
-            if status not in ("completed", "failed"):
-                return tool_error("fastCRW crawl timed out after 5 minutes")
-            if status == "failed":
-                return tool_error(f"fastCRW crawl failed: {status_resp.get('error', 'unknown')}")
 
             # Normalize crawl results
-            crawl_data = status_resp.get("data", [])
             results = []
-            for page in crawl_data:
+            for page in crawl_pages:
                 page_content = page.get("markdown", "") or page.get("html", "")
-                page_meta = page.get("metadata", {})
+                page_meta = page.get("metadata") or {}
                 if not isinstance(page_meta, dict):
                     page_meta = {}
                 results.append({
@@ -2224,10 +2203,13 @@ if __name__ == "__main__":
             print("   Using Tavily API (https://tavily.com)")
         elif backend == "crw":
             crw_url = os.getenv("CRW_API_URL", "").strip().rstrip("/")
+            crw_key = os.getenv("CRW_API_KEY", "").strip()
             if crw_url:
-                print(f"   Using self-hosted fastCRW: {crw_url}")
-            else:
+                print(f"   Using fastCRW HTTP mode: {crw_url}")
+            elif crw_key:
                 print("   Using fastCRW cloud API (fastcrw.com)")
+            else:
+                print("   Using fastCRW subprocess mode (crw-mcp binary)")
         else:
             if firecrawl_url_available:
                 print(f"   Using self-hosted Firecrawl: {os.getenv('FIRECRAWL_API_URL').strip().rstrip('/')}")

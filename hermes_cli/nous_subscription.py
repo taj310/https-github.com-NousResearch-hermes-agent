@@ -260,7 +260,11 @@ def get_nous_subscription_features(
     direct_firecrawl = bool(get_env_value("FIRECRAWL_API_KEY") or get_env_value("FIRECRAWL_API_URL"))
     direct_parallel = bool(get_env_value("PARALLEL_API_KEY"))
     direct_tavily = bool(get_env_value("TAVILY_API_KEY"))
-    direct_crw = bool(get_env_value("CRW_API_KEY") or get_env_value("CRW_API_URL"))
+    try:
+        from tools.web_tools import _is_crw_available
+        direct_crw = _is_crw_available()
+    except Exception:
+        direct_crw = bool(get_env_value("CRW_API_KEY") or get_env_value("CRW_API_URL"))
     direct_fal = bool(get_env_value("FAL_KEY"))
     direct_openai_tts = bool(resolve_openai_audio_api_key())
     direct_elevenlabs = bool(get_env_value("ELEVENLABS_API_KEY"))
