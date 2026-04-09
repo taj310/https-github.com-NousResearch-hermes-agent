@@ -947,7 +947,14 @@ def _run_browser_command(
                 path_parts.insert(0, part)
 
         browser_env["PATH"] = ":".join(path_parts)
-        browser_env["AGENT_BROWSER_SOCKET_DIR"] = task_socket_dir
+
+        # Only set AGENT_BROWSER_SOCKET_DIR in local (--session) mode.
+        # In CDP mode (--cdp), the socket daemon hangs because agent-browser
+        # tries to use Unix socket IPC which doesn't work properly when
+        # connecting to an external browser via CDP.  We still create the
+        # directory below for stdout/stderr temp files.
+        if not session_info.get("cdp_url"):
+            browser_env["AGENT_BROWSER_SOCKET_DIR"] = task_socket_dir
         
         # Use temp files for stdout/stderr instead of pipes.
         # agent-browser starts a background daemon that inherits file
