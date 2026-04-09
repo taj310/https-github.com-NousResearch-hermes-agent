@@ -6,6 +6,7 @@ turn counting, tags), and schema completeness.
 """
 
 import json
+import re
 import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -18,6 +19,7 @@ from plugins.memory.hindsight import (
     REFLECT_SCHEMA,
     RETAIN_SCHEMA,
     _load_config,
+    _normalize_retain_tags,
 )
 
 
@@ -32,14 +34,31 @@ def _clean_env(monkeypatch):
     for key in (
         "HINDSIGHT_API_KEY", "HINDSIGHT_API_URL", "HINDSIGHT_BANK_ID",
         "HINDSIGHT_BUDGET", "HINDSIGHT_MODE", "HINDSIGHT_LLM_API_KEY",
+        "HINDSIGHT_RETAIN_TAGS", "HINDSIGHT_RETAIN_SOURCE",
+        "HINDSIGHT_RETAIN_USER_PREFIX", "HINDSIGHT_RETAIN_ASSISTANT_PREFIX",
+        "HINDSIGHT_RETAIN_CHUNK_EVERY_N_TURNS",
     ):
         monkeypatch.delenv(key, raising=False)
 
 
 def _make_mock_client():
     """Create a mock Hindsight client with async methods."""
+    async def _aretain(
+        bank_id,
+        content,
+        timestamp=None,
+        context=None,
+        document_id=None,
+        metadata=None,
+        entities=None,
+        tags=None,
+        update_mode=None,
+        retain_async=None,
+    ):
+        return SimpleNamespace(ok=True)
+
     client = MagicMock()
-    client.aretain = AsyncMock()
+    client.aretain = AsyncMock(side_effect=_aretain)
     client.arecall = AsyncMock(
         return_value=SimpleNamespace(
             results=[
@@ -54,6 +73,14 @@ def _make_mock_client():
     client.aretain_batch = AsyncMock()
     client.aclose = AsyncMock()
     return client
+
+
+class _FakeSessionDB:
+    def __init__(self, messages=None):
+        self._messages = list(messages or [])
+
+    def get_messages_as_conversation(self, session_id):
+        return list(self._messages)
 
 
 @pytest.fixture()
@@ -109,6 +136,18 @@ def provider_with_config(tmp_path, monkeypatch):
     return _make
 
 
+def test_normalize_retain_tags_accepts_csv_and_dedupes():
+    assert _normalize_retain_tags("agent:abner, source_system:hermes-agent, agent:abner") == [
+        "agent:abner",
+        "source_system:hermes-agent",
+    ]
+
+
+def test_normalize_retain_tags_accepts_json_array_string():
+    value = json.dumps(["agent:abner", "source_system:hermes-agent"])
+    assert _normalize_retain_tags(value) == ["agent:abner", "source_system:hermes-agent"]
+
+
 # ---------------------------------------------------------------------------
 # Schema tests
 # ---------------------------------------------------------------------------
@@ -118,6 +157,7 @@ class TestSchemas:
     def test_retain_schema_has_content(self):
         assert RETAIN_SCHEMA["name"] == "hindsight_retain"
         assert "content" in RETAIN_SCHEMA["parameters"]["properties"]
+        assert "tags" in RETAIN_SCHEMA["parameters"]["properties"]
         assert "content" in RETAIN_SCHEMA["parameters"]["required"]
 
     def test_recall_schema_has_query(self):
@@ -160,7 +200,11 @@ class TestConfig:
 
     def test_custom_config_values(self, provider_with_config):
         p = provider_with_config(
-            tags=["tag1", "tag2"],
+            retain_tags=["tag1", "tag2"],
+            retain_source="hermes",
+            retain_user_prefix="User (Josh)",
+            retain_assistant_prefix="Assistant (Abner)",
+            retain_chunk_every_n_turns=2,
             recall_tags=["recall-tag"],
             recall_tags_match="all",
             auto_retain=False,
@@ -175,6 +219,11 @@ class TestConfig:
             bank_mission="Test agent mission",
         )
         assert p._tags == ["tag1", "tag2"]
+        assert p._retain_tags == ["tag1", "tag2"]
+        assert p._retain_source == "hermes"
+        assert p._retain_user_prefix == "User (Josh)"
+        assert p._retain_assistant_prefix == "Assistant (Abner)"
+        assert p._retain_chunk_every_n_turns == 2
         assert p._recall_tags == ["recall-tag"]
         assert p._recall_tags_match == "all"
         assert p._auto_retain is False
@@ -222,10 +271,19 @@ class TestToolHandlers:
         assert call_kwargs["content"] == "user likes dark mode"
 
     def test_retain_with_tags(self, provider_with_config):
-        p = provider_with_config(tags=["pref", "ui"])
+        p = provider_with_config(retain_tags=["pref", "ui"])
         p.handle_tool_call("hindsight_retain", {"content": "likes dark mode"})
         call_kwargs = p._client.aretain.call_args.kwargs
         assert call_kwargs["tags"] == ["pref", "ui"]
+
+    def test_retain_merges_per_call_tags_with_config_tags(self, provider_with_config):
+        p = provider_with_config(retain_tags=["pref", "ui"])
+        p.handle_tool_call(
+            "hindsight_retain",
+            {"content": "likes dark mode", "tags": ["client:x", "ui"]},
+        )
+        call_kwargs = p._client.aretain.call_args.kwargs
+        assert call_kwargs["tags"] == ["pref", "ui", "client:x"]
 
     def test_retain_without_tags(self, provider):
         provider.handle_tool_call("hindsight_retain", {"content": "hello"})
@@ -389,132 +447,228 @@ class TestPrefetch:
 
 
 class TestSyncTurn:
-    def _get_retain_kwargs(self, provider):
-        """Helper to get the kwargs from the aretain_batch call."""
-        return provider._client.aretain_batch.call_args.kwargs
+    def test_initialize_restores_turn_state_from_session_history(self, tmp_path, monkeypatch):
+        config = {
+            "mode": "cloud",
+            "apiKey": "***",
+            "api_url": "http://localhost:9999",
+            "bank_id": "test-bank",
+            "budget": "mid",
+            "memory_mode": "hybrid",
+            "retain_chunk_every_n_turns": 2,
+        }
+        config_path = tmp_path / "hindsight" / "config.json"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(json.dumps(config))
+        monkeypatch.setattr("plugins.memory.hindsight.get_hermes_home", lambda: tmp_path)
 
-    def _get_retain_content(self, provider):
-        """Helper to get the raw content string from the first item."""
-        kwargs = self._get_retain_kwargs(provider)
-        return kwargs["items"][0]["content"]
+        session_db = _FakeSessionDB([
+            {"role": "user", "content": "turn1-user"},
+            {"role": "assistant", "content": "turn1-tool-plan"},
+            {"role": "tool", "content": "tool output"},
+            {"role": "assistant", "content": "turn1-final"},
+            {"role": "user", "content": "turn2-user"},
+            {"role": "assistant", "content": "turn2-final"},
+        ])
 
-    def _get_retain_messages(self, provider):
-        """Helper to parse the first turn's messages from retained content.
+        p = HindsightMemoryProvider()
+        p.initialize(
+            session_id="test-session",
+            hermes_home=str(tmp_path),
+            platform="cli",
+            session_db=session_db,
+        )
 
-        Content is a JSON array of turns: [[msgs...], [msgs...], ...]
-        For single-turn tests, returns the first turn's messages.
-        """
-        content = self._get_retain_content(provider)
-        turns = json.loads(content)
-        return turns[0] if len(turns) == 1 else turns
+        assert p._turn_index == 2
+        assert p._turn_counter == 2
+        assert p._turn_history == [
+            {"user": "turn1-user", "assistant": "turn1-final"},
+            {"user": "turn2-user", "assistant": "turn2-final"},
+        ]
 
-    def test_sync_turn_retains(self, provider):
-        provider.sync_turn("hello", "hi there")
-        if provider._sync_thread:
-            provider._sync_thread.join(timeout=5.0)
-        provider._client.aretain_batch.assert_called_once()
-        messages = self._get_retain_messages(provider)
-        assert len(messages) == 2
-        assert messages[0]["role"] == "user"
-        assert messages[0]["content"] == "hello"
-        assert "timestamp" in messages[0]
-        assert messages[1]["role"] == "assistant"
-        assert messages[1]["content"] == "hi there"
-        assert "timestamp" in messages[1]
+    def test_sync_turn_resumes_turn_numbering_from_session_history(self, tmp_path, monkeypatch):
+        config = {
+            "mode": "cloud",
+            "apiKey": "***",
+            "api_url": "http://localhost:9999",
+            "bank_id": "test-bank",
+            "budget": "mid",
+            "memory_mode": "hybrid",
+        }
+        config_path = tmp_path / "hindsight" / "config.json"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(json.dumps(config))
+        monkeypatch.setattr("plugins.memory.hindsight.get_hermes_home", lambda: tmp_path)
+
+        session_db = _FakeSessionDB([
+            {"role": "user", "content": "turn1-user"},
+            {"role": "assistant", "content": "turn1-final"},
+            {"role": "user", "content": "turn2-user"},
+            {"role": "assistant", "content": "turn2-final"},
+        ])
+
+        p = HindsightMemoryProvider()
+        p.initialize(
+            session_id="test-session",
+            hermes_home=str(tmp_path),
+            platform="cli",
+            session_db=session_db,
+        )
+        p._client = _make_mock_client()
+
+        p.sync_turn("turn3-user", "turn3-final")
+        p._sync_thread.join(timeout=5.0)
+
+        call_kwargs = p._client.aretain.call_args.kwargs
+        assert call_kwargs["document_id"] == "hermes:test-session:turn:000003"
+        assert call_kwargs["metadata"]["turn_index"] == "3"
+
+    def test_sync_turn_resumed_chunk_window_uses_restored_history(self, tmp_path, monkeypatch):
+        config = {
+            "mode": "cloud",
+            "apiKey": "***",
+            "api_url": "http://localhost:9999",
+            "bank_id": "test-bank",
+            "budget": "mid",
+            "memory_mode": "hybrid",
+            "retain_chunk_every_n_turns": 2,
+            "retain_async": False,
+            "retain_user_prefix": "User (Josh)",
+            "retain_assistant_prefix": "Assistant (Abner)",
+        }
+        config_path = tmp_path / "hindsight" / "config.json"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(json.dumps(config))
+        monkeypatch.setattr("plugins.memory.hindsight.get_hermes_home", lambda: tmp_path)
+
+        session_db = _FakeSessionDB([
+            {"role": "user", "content": "turn1-user"},
+            {"role": "assistant", "content": "turn1-final"},
+        ])
+
+        p = HindsightMemoryProvider()
+        p.initialize(
+            session_id="test-session",
+            hermes_home=str(tmp_path),
+            platform="cli",
+            session_db=session_db,
+        )
+        p._client = _make_mock_client()
+
+        p.sync_turn("turn2-user", "turn2-final")
+        p._sync_thread.join(timeout=5.0)
+
+        assert p._client.aretain.call_count == 2
+        second_turn = p._client.aretain.call_args_list[0].kwargs
+        window = p._client.aretain.call_args_list[1].kwargs
+        assert second_turn["document_id"] == "hermes:test-session:turn:000002"
+        assert second_turn["retain_async"] is False
+        assert window["document_id"] == "hermes:test-session:window:000002"
+        assert window["retain_async"] is False
+        assert window["content"] == (
+            "User (Josh): turn1-user\nAssistant (Abner): turn1-final\n\n"
+            "User (Josh): turn2-user\nAssistant (Abner): turn2-final"
+        )
+
+    def test_sync_turn_retains_metadata_rich_turn(self, provider_with_config):
+        p = provider_with_config(
+            retain_tags=["conv", "session1"],
+            retain_source="hermes",
+            retain_user_prefix="User (Josh)",
+            retain_assistant_prefix="Assistant (Abner)",
+        )
+        p.initialize(
+            session_id="session-1",
+            platform="discord",
+            user_id="josh-123",
+            user_name="Josh",
+            chat_id="1485316232612941897",
+            chat_name="abner-forums",
+            chat_type="thread",
+            thread_id="1491249007475949698",
+            agent_identity="abner",
+        )
+        p._client = _make_mock_client()
+
+        p.sync_turn("hello", "hi there")
+        p._sync_thread.join(timeout=5.0)
+
+        p._client.aretain.assert_called_once()
+        call_kwargs = p._client.aretain.call_args.kwargs
+        assert call_kwargs["context"] == "conversation between Hermes Agent and the User"
+        assert call_kwargs["document_id"] == "hermes:session-1:turn:000001"
+        assert call_kwargs["retain_async"] is True
+        assert call_kwargs["tags"] == ["conv", "session1"]
+        assert call_kwargs["content"] == "User (Josh): hello\nAssistant (Abner): hi there"
+        assert call_kwargs["metadata"]["source"] == "hermes"
+        assert call_kwargs["metadata"]["session_id"] == "session-1"
+        assert call_kwargs["metadata"]["platform"] == "discord"
+        assert call_kwargs["metadata"]["user_id"] == "josh-123"
+        assert call_kwargs["metadata"]["user_name"] == "Josh"
+        assert call_kwargs["metadata"]["chat_id"] == "1485316232612941897"
+        assert call_kwargs["metadata"]["chat_name"] == "abner-forums"
+        assert call_kwargs["metadata"]["chat_type"] == "thread"
+        assert call_kwargs["metadata"]["thread_id"] == "1491249007475949698"
+        assert call_kwargs["metadata"]["agent_identity"] == "abner"
+        assert call_kwargs["metadata"]["retention_scope"] == "turn"
+        assert call_kwargs["metadata"]["turn_index"] == "1"
+        assert call_kwargs["metadata"]["message_count"] == "2"
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z", call_kwargs["metadata"]["retained_at"])
 
     def test_sync_turn_skipped_when_auto_retain_off(self, provider_with_config):
         p = provider_with_config(auto_retain=False)
         p.sync_turn("hello", "hi")
         assert p._sync_thread is None
-        p._client.aretain_batch.assert_not_called()
-
-    def test_sync_turn_with_tags(self, provider_with_config):
-        p = provider_with_config(tags=["conv", "session1"])
-        p.sync_turn("hello", "hi")
-        if p._sync_thread:
-            p._sync_thread.join(timeout=5.0)
-        item = p._client.aretain_batch.call_args.kwargs["items"][0]
-        assert item["tags"] == ["conv", "session1"]
-
-    def test_sync_turn_uses_aretain_batch(self, provider):
-        """sync_turn should use aretain_batch with retain_async."""
-        provider.sync_turn("hello", "hi")
-        if provider._sync_thread:
-            provider._sync_thread.join(timeout=5.0)
-        provider._client.aretain_batch.assert_called_once()
-        call_kwargs = provider._client.aretain_batch.call_args.kwargs
-        assert call_kwargs["document_id"] == "test-session"
-        assert call_kwargs["retain_async"] is True
-        assert len(call_kwargs["items"]) == 1
-        assert call_kwargs["items"][0]["context"] == "conversation between Hermes Agent and the User"
-
-    def test_sync_turn_custom_context(self, provider_with_config):
-        p = provider_with_config(retain_context="my-agent")
-        p.sync_turn("hello", "hi")
-        if p._sync_thread:
-            p._sync_thread.join(timeout=5.0)
-        item = p._client.aretain_batch.call_args.kwargs["items"][0]
-        assert item["context"] == "my-agent"
+        p._client.aretain.assert_not_called()
 
     def test_sync_turn_every_n_turns(self, provider_with_config):
-        """With retain_every_n_turns=3, only retains on every 3rd turn."""
-        p = provider_with_config(retain_every_n_turns=3)
-
+        p = provider_with_config(retain_every_n_turns=3, retain_async=False)
         p.sync_turn("turn1-user", "turn1-asst")
-        assert p._sync_thread is None  # not retained yet
-
+        assert p._sync_thread is None
         p.sync_turn("turn2-user", "turn2-asst")
-        assert p._sync_thread is None  # not retained yet
-
+        assert p._sync_thread is None
         p.sync_turn("turn3-user", "turn3-asst")
-        assert p._sync_thread is not None  # retained!
+        p._sync_thread.join(timeout=5.0)
+        p._client.aretain.assert_called_once()
+        call_kwargs = p._client.aretain.call_args.kwargs
+        assert call_kwargs["document_id"] == "hermes:test-session:turn:000003"
+        assert call_kwargs["retain_async"] is False
+        assert "turn3-user" in call_kwargs["content"]
+
+    def test_sync_turn_emits_periodic_conversation_windows(self, provider_with_config):
+        p = provider_with_config(
+            retain_chunk_every_n_turns=2,
+            retain_context="custom-ctx",
+            retain_user_prefix="User (Josh)",
+            retain_assistant_prefix="Assistant (Abner)",
+        )
+        p.sync_turn("turn1-user", "turn1-asst")
+        p._sync_thread.join(timeout=5.0)
+        p.sync_turn("turn2-user", "turn2-asst")
         p._sync_thread.join(timeout=5.0)
 
-        p._client.aretain_batch.assert_called_once()
-        content = p._client.aretain_batch.call_args.kwargs["items"][0]["content"]
-        # Should contain all 3 turns
-        assert "turn1-user" in content
-        assert "turn2-user" in content
-        assert "turn3-user" in content
-
-    def test_sync_turn_accumulates_full_session(self, provider_with_config):
-        """Each retain sends the ENTIRE session, not just the latest batch."""
-        p = provider_with_config(retain_every_n_turns=2)
-
-        p.sync_turn("turn1-user", "turn1-asst")
-        p.sync_turn("turn2-user", "turn2-asst")
-        if p._sync_thread:
-            p._sync_thread.join(timeout=5.0)
-
-        p._client.aretain_batch.reset_mock()
-
-        p.sync_turn("turn3-user", "turn3-asst")
-        p.sync_turn("turn4-user", "turn4-asst")
-        if p._sync_thread:
-            p._sync_thread.join(timeout=5.0)
-
-        content = p._client.aretain_batch.call_args.kwargs["items"][0]["content"]
-        # Should contain ALL turns from the session
-        assert "turn1-user" in content
-        assert "turn2-user" in content
-        assert "turn3-user" in content
-        assert "turn4-user" in content
-
-    def test_sync_turn_passes_document_id(self, provider):
-        """sync_turn should pass session_id as document_id for dedup."""
-        provider.sync_turn("hello", "hi")
-        if provider._sync_thread:
-            provider._sync_thread.join(timeout=5.0)
-        call_kwargs = provider._client.aretain_batch.call_args.kwargs
-        assert call_kwargs["document_id"] == "test-session"
+        assert p._client.aretain.call_count == 3
+        first_turn = p._client.aretain.call_args_list[0].kwargs
+        second_turn = p._client.aretain.call_args_list[1].kwargs
+        window = p._client.aretain.call_args_list[2].kwargs
+        assert first_turn["document_id"] == "hermes:test-session:turn:000001"
+        assert second_turn["document_id"] == "hermes:test-session:turn:000002"
+        assert window["document_id"] == "hermes:test-session:window:000002"
+        assert second_turn["context"] == "custom-ctx"
+        assert window["context"] == "custom-ctx_window"
+        assert window["metadata"]["retention_scope"] == "window"
+        assert window["metadata"]["window_turns"] == "2"
+        assert window["metadata"]["message_count"] == "4"
+        assert window["content"] == (
+            "User (Josh): turn1-user\nAssistant (Abner): turn1-asst\n\n"
+            "User (Josh): turn2-user\nAssistant (Abner): turn2-asst"
+        )
 
     def test_sync_turn_error_does_not_raise(self, provider):
-        """Errors in sync_turn should be swallowed (non-blocking)."""
-        provider._client.aretain_batch.side_effect = RuntimeError("network error")
+        provider._client.aretain.side_effect = RuntimeError("network error")
         provider.sync_turn("hello", "hi")
         if provider._sync_thread:
             provider._sync_thread.join(timeout=5.0)
-        # Should not raise
 
 
 # ---------------------------------------------------------------------------
@@ -555,10 +709,12 @@ class TestConfigSchema:
             "mode", "api_url", "api_key", "llm_provider", "llm_api_key",
             "llm_model", "bank_id", "bank_mission", "bank_retain_mission",
             "recall_budget", "memory_mode", "recall_prefetch_method",
-            "tags", "recall_tags", "recall_tags_match",
+            "retain_tags", "retain_source",
+            "retain_user_prefix", "retain_assistant_prefix",
+            "retain_chunk_every_n_turns",
+            "recall_tags", "recall_tags_match",
             "auto_recall", "auto_retain",
-            "retain_every_n_turns", "retain_async",
-            "retain_context",
+            "retain_every_n_turns", "retain_async", "retain_context",
             "recall_max_tokens", "recall_max_input_chars",
             "recall_prompt_preamble",
         }
