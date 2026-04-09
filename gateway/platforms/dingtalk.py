@@ -27,11 +27,12 @@ from typing import Any, Dict, Optional
 
 try:
     import dingtalk_stream
-    from dingtalk_stream import ChatbotHandler, ChatbotMessage
+    from dingtalk_stream import AsyncChatbotHandler, ChatbotMessage
     DINGTALK_STREAM_AVAILABLE = True
 except ImportError:
     DINGTALK_STREAM_AVAILABLE = False
     dingtalk_stream = None  # type: ignore[assignment]
+    AsyncChatbotHandler = object  # type: ignore[assignment]
 
 try:
     import httpx
@@ -132,7 +133,7 @@ class DingTalkAdapter(BasePlatformAdapter):
         while self._running:
             try:
                 logger.debug("[%s] Starting stream client...", self.name)
-                await asyncio.to_thread(self._stream_client.start)
+                await self._stream_client.start()
             except asyncio.CancelledError:
                 return
             except Exception as e:
@@ -312,7 +313,7 @@ class DingTalkAdapter(BasePlatformAdapter):
 # Internal stream handler
 # ---------------------------------------------------------------------------
 
-class _IncomingHandler(ChatbotHandler if DINGTALK_STREAM_AVAILABLE else object):
+class _IncomingHandler(AsyncChatbotHandler if DINGTALK_STREAM_AVAILABLE else object):
     """dingtalk-stream ChatbotHandler that forwards messages to the adapter."""
 
     def __init__(self, adapter: DingTalkAdapter, loop: asyncio.AbstractEventLoop):
@@ -321,7 +322,7 @@ class _IncomingHandler(ChatbotHandler if DINGTALK_STREAM_AVAILABLE else object):
         self._adapter = adapter
         self._loop = loop
 
-    def process(self, message: "ChatbotMessage"):
+    def process(self, callback_message):
         """Called by dingtalk-stream in its thread when a message arrives.
 
         Schedules the async handler on the main event loop.
@@ -329,12 +330,11 @@ class _IncomingHandler(ChatbotHandler if DINGTALK_STREAM_AVAILABLE else object):
         loop = self._loop
         if loop is None or loop.is_closed():
             logger.error("[DingTalk] Event loop unavailable, cannot dispatch message")
-            return dingtalk_stream.AckMessage.STATUS_OK, "OK"
+            return
 
+        message = ChatbotMessage.from_dict(getattr(callback_message, 'data', {}) or {})
         future = asyncio.run_coroutine_threadsafe(self._adapter._on_message(message), loop)
         try:
             future.result(timeout=60)
         except Exception:
             logger.exception("[DingTalk] Error processing incoming message")
-
-        return dingtalk_stream.AckMessage.STATUS_OK, "OK"
