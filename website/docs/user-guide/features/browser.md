@@ -56,9 +56,11 @@ BROWSER_USE_API_KEY=***
 
 Get your API key at [browser-use.com](https://browser-use.com). Browser Use provides a cloud browser via its REST API. If both Browserbase and Browser Use credentials are set, Browserbase takes priority.
 
-### Firecrawl cloud mode
+### Firecrawl browser mode
 
-To use Firecrawl as your cloud browser provider, add:
+Firecrawl browser sessions can target either the hosted Firecrawl cloud API or a self-hosted Firecrawl instance.
+
+For Firecrawl cloud, add:
 
 ```bash
 # Add to ~/.hermes/.env
@@ -72,11 +74,16 @@ hermes setup tools
 # → Browser Automation → Firecrawl
 ```
 
+For a self-hosted Firecrawl instance, you can point Hermes at your local deployment instead. API keys are optional there unless you enabled auth on the Firecrawl side.
+
 Optional settings:
 
 ```bash
 # Self-hosted Firecrawl instance (default: https://api.firecrawl.dev)
 FIRECRAWL_API_URL=http://localhost:3002
+
+# If your self-hosted instance has auth enabled, also set:
+# FIRECRAWL_API_KEY=***
 
 # Session TTL in seconds (default: 300)
 FIRECRAWL_BROWSER_TTL=600
