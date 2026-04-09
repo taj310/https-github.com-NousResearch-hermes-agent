@@ -2982,8 +2982,9 @@ class AIAgent:
         so the rebuilt prompt captures any writes from this session.
         """
         self._cached_system_prompt = None
-        if self._memory_store:
-            self._memory_store.load_from_disk()
+        _mem = getattr(self, '_memory_store', None)
+        if _mem:
+            _mem.load_from_disk()
 
     def _responses_tools(self, tools: Optional[List[Dict[str, Any]]] = None) -> Optional[List[Dict[str, Any]]]:
         """Convert chat-completions tool schemas to Responses function-tool schemas."""
@@ -4968,9 +4969,21 @@ class AIAgent:
                 # Swap OpenAI client and config in-place
                 self.api_key = fb_client.api_key
                 self.client = fb_client
+                # Preserve provider-specific headers that
+                # resolve_provider_client() may have baked into
+                # fb_client via the default_headers kwarg.  The OpenAI
+                # SDK stores these in _custom_headers.  Without this,
+                # subsequent request-client rebuilds (via
+                # _create_request_openai_client) drop the headers,
+                # causing 403s from providers like Kimi Coding that
+                # require a User-Agent sentinel.
+                fb_headers = getattr(fb_client, "_custom_headers", None)
+                if not fb_headers:
+                    fb_headers = getattr(fb_client, "default_headers", None)
                 self._client_kwargs = {
                     "api_key": fb_client.api_key,
                     "base_url": fb_base_url,
+                    **({"default_headers": dict(fb_headers)} if fb_headers else {}),
                 }
 
             # Re-evaluate prompt caching for the new provider/model
@@ -4998,6 +5011,10 @@ class AIAgent:
                 self.context_compressor.threshold_tokens = int(
                     fb_context_length * self.context_compressor.threshold_percent
                 )
+
+            # Invalidate cached system prompt so the model/provider header
+            # reflects the fallback runtime on the next request.
+            self._invalidate_system_prompt()
 
             self._emit_status(
                 f"🔄 Primary model failed — switching to fallback: "
@@ -5068,6 +5085,10 @@ class AIAgent:
             # ── Reset fallback chain for the new turn ──
             self._fallback_activated = False
             self._fallback_index = 0
+
+            # Invalidate cached system prompt so the model/provider header
+            # reflects the restored primary runtime.
+            self._invalidate_system_prompt()
 
             logging.info(
                 "Primary runtime restored for new turn: %s (%s)",
