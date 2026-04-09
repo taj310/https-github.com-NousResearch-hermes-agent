@@ -103,6 +103,11 @@ HERMES_OVERLAYS: Dict[str, HermesOverlay] = {
         transport="openai_chat",
         base_url_env_var="DASHSCOPE_BASE_URL",
     ),
+    "qiniu": HermesOverlay(
+        transport="openai_chat",
+        base_url_override="https://api.qnaigc.com/v1",
+        base_url_env_var="QINIU_BASE_URL",
+    ),
     "vercel": HermesOverlay(
         transport="openai_chat",
         is_aggregator=True,
@@ -211,6 +216,9 @@ ALIASES: Dict[str, str] = {
     "aliyun": "alibaba",
     "qwen": "alibaba",
     "alibaba-cloud": "alibaba",
+
+    # qiniu
+    "qiniu": "qiniu",
 
     # huggingface
     "hf": "huggingface",
@@ -366,6 +374,7 @@ LABELS: Dict[str, str] = {
     "minimax-cn": "MiniMax (China)",
     "deepseek": "DeepSeek",
     "alibaba": "Alibaba Cloud (DashScope)",
+    "qiniu": "Qiniu",
     "vercel": "Vercel AI Gateway",
     "opencode": "OpenCode Zen",
     "opencode-go": "OpenCode Go",
