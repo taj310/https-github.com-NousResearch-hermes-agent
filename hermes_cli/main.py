@@ -646,6 +646,7 @@ def cmd_chat(args):
         "verbose": args.verbose,
         "quiet": getattr(args, "quiet", False),
         "query": args.query,
+        "image": getattr(args, "image", None),
         "resume": getattr(args, "resume", None),
         "worktree": getattr(args, "worktree", False),
         "checkpoints": getattr(args, "checkpoints", False),
@@ -918,6 +919,7 @@ def select_provider_and_model(args=None):
         "openrouter": "OpenRouter",
         "nous": "Nous Portal",
         "openai-codex": "OpenAI Codex",
+        "chatgpt-web": "ChatGPT Web",
         "qwen-oauth": "Qwen OAuth",
         "copilot-acp": "GitHub Copilot ACP",
         "copilot": "GitHub Copilot",
@@ -948,6 +950,7 @@ def select_provider_and_model(args=None):
         ("openrouter", "OpenRouter (100+ models, pay-per-use)"),
         ("anthropic", "Anthropic (Claude models — API key or Claude Code)"),
         ("openai-codex", "OpenAI Codex"),
+        ("chatgpt-web", "ChatGPT Web (ChatGPT.com web-app models)"),
         ("qwen-oauth", "Qwen OAuth (reuses local Qwen CLI login)"),
         ("copilot", "GitHub Copilot (uses GITHUB_TOKEN or gh auth token)"),
         ("huggingface", "Hugging Face Inference Providers (20+ open models)"),
@@ -1045,6 +1048,8 @@ def select_provider_and_model(args=None):
         _model_flow_nous(config, current_model, args=args)
     elif selected_provider == "openai-codex":
         _model_flow_openai_codex(config, current_model)
+    elif selected_provider == "chatgpt-web":
+        _model_flow_chatgpt_web(config, current_model)
     elif selected_provider == "qwen-oauth":
         _model_flow_qwen_oauth(config, current_model)
     elif selected_provider == "copilot-acp":
@@ -1361,6 +1366,53 @@ def _model_flow_openai_codex(config, current_model=""):
     else:
         print("No change.")
 
+
+def _model_flow_chatgpt_web(config, current_model=""):
+    """ChatGPT Web provider: reuse ChatGPT auth, then pick a web-app model slug."""
+    from hermes_cli.auth import (
+        get_chatgpt_web_auth_status,
+        _prompt_model_selection,
+        _save_model_choice,
+        _update_config_for_provider,
+        _login_openai_codex,
+        PROVIDER_REGISTRY,
+    )
+    from hermes_cli.chatgpt_web import (
+        DEFAULT_CHATGPT_WEB_BASE_URL,
+        fetch_chatgpt_web_model_ids,
+        resolve_chatgpt_web_runtime_credentials,
+    )
+    import argparse
+
+    status = get_chatgpt_web_auth_status()
+    if not status.get("logged_in"):
+        print("Not logged into ChatGPT Web. Starting OpenAI login...")
+        print()
+        try:
+            mock_args = argparse.Namespace()
+            _login_openai_codex(mock_args, PROVIDER_REGISTRY["openai-codex"])
+        except SystemExit:
+            print("Login cancelled or failed.")
+            return
+        except Exception as exc:
+            print(f"Login failed: {exc}")
+            return
+
+    access_token = None
+    try:
+        creds = resolve_chatgpt_web_runtime_credentials()
+        access_token = creds.get("api_key")
+    except Exception:
+        pass
+
+    web_models = fetch_chatgpt_web_model_ids(access_token=access_token)
+    selected = _prompt_model_selection(web_models, current_model=current_model)
+    if selected:
+        _save_model_choice(selected)
+        _update_config_for_provider("chatgpt-web", DEFAULT_CHATGPT_WEB_BASE_URL)
+        print(f"Default model set to: {selected} (via ChatGPT Web)")
+    else:
+        print("No change.")
 
 
 _DEFAULT_QWEN_PORTAL_MODELS = [
@@ -3760,7 +3812,7 @@ def cmd_update(args):
         # running gateway needs restarting to pick up the new code.
         try:
             from hermes_cli.gateway import (
-                is_macos, is_linux, _ensure_user_systemd_env,
+                is_macos, supports_systemd_services, _ensure_user_systemd_env,
                 find_gateway_pids,
                 _get_service_pids,
             )
@@ -3771,7 +3823,7 @@ def cmd_update(args):
 
             # --- Systemd services (Linux) ---
             # Discover all hermes-gateway* units (default + profiles)
-            if is_linux():
+            if supports_systemd_services():
                 try:
                     _ensure_user_systemd_env()
                 except Exception:
@@ -4289,6 +4341,10 @@ For more help on a command:
         help="Single query (non-interactive mode)"
     )
     chat_parser.add_argument(
+        "--image",
+        help="Optional local image path to attach to a single query"
+    )
+    chat_parser.add_argument(
         "-m", "--model",
         help="Model to use (e.g., anthropic/claude-sonnet-4)"
     )
@@ -4304,7 +4360,7 @@ For more help on a command:
     )
     chat_parser.add_argument(
         "--provider",
-        choices=["auto", "openrouter", "nous", "openai-codex", "copilot-acp", "copilot", "anthropic", "gemini", "huggingface", "zai", "kimi-coding", "minimax", "minimax-cn", "kilocode"],
+        choices=["auto", "openrouter", "nous", "openai-codex", "chatgpt-web", "copilot-acp", "copilot", "anthropic", "gemini", "huggingface", "zai", "kimi-coding", "minimax", "minimax-cn", "kilocode"],
         default=None,
         help="Inference provider (default: auto)"
     )
@@ -4519,7 +4575,7 @@ For more help on a command:
     )
     login_parser.add_argument(
         "--provider",
-        choices=["nous", "openai-codex"],
+        choices=["nous", "openai-codex", "chatgpt-web"],
         default=None,
         help="Provider to authenticate with (default: nous)"
     )
@@ -4573,7 +4629,7 @@ For more help on a command:
     )
     logout_parser.add_argument(
         "--provider",
-        choices=["nous", "openai-codex"],
+        choices=["nous", "openai-codex", "chatgpt-web"],
         default=None,
         help="Provider to log out from (default: active provider)"
     )
@@ -4604,6 +4660,12 @@ For more help on a command:
     auth_remove.add_argument("target", help="Credential index, entry id, or exact label")
     auth_reset = auth_subparsers.add_parser("reset", help="Clear exhaustion status for all credentials for a provider")
     auth_reset.add_argument("provider", help="Provider id")
+    auth_browser = auth_subparsers.add_parser("browser", help="Bootstrap auth by launching a local browser session")
+    auth_browser.add_argument("provider", nargs="?", default="chatgpt-web", choices=["chatgpt-web"], help="Provider id (currently only chatgpt-web)")
+    auth_browser.add_argument("--label", help="Optional display label for the stored credential")
+    auth_browser.add_argument("--timeout", type=int, default=15 * 60, help="How long to wait for the browser login flow in seconds")
+    auth_browser.add_argument("--debug-port", type=int, default=9222, help="Local Chromium remote-debugging port")
+    auth_browser.add_argument("--keep-open", action="store_true", help="Leave the browser/X11 session running after auth completes")
     auth_parser.set_defaults(func=cmd_auth)
 
     # =========================================================================

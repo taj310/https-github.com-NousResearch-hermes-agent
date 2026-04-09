@@ -79,6 +79,11 @@ def _effective_provider_label() -> str:
     return provider_label(effective)
 
 
+def _is_termux() -> bool:
+    prefix = os.getenv("PREFIX", "")
+    return bool(os.getenv("TERMUX_VERSION") or "com.termux/files/usr" in prefix)
+
+
 def show_status(args):
     """Show status of all Hermes Agent components."""
     show_all = getattr(args, 'all', False)
@@ -153,13 +158,20 @@ def show_status(args):
     print(color("◆ Auth Providers", Colors.CYAN, Colors.BOLD))
 
     try:
-        from hermes_cli.auth import get_nous_auth_status, get_codex_auth_status, get_qwen_auth_status
+        from hermes_cli.auth import (
+            get_chatgpt_web_auth_status,
+            get_codex_auth_status,
+            get_nous_auth_status,
+            get_qwen_auth_status,
+        )
         nous_status = get_nous_auth_status()
         codex_status = get_codex_auth_status()
+        chatgpt_web_status = get_chatgpt_web_auth_status()
         qwen_status = get_qwen_auth_status()
     except Exception:
         nous_status = {}
         codex_status = {}
+        chatgpt_web_status = {}
         qwen_status = {}
 
     nous_logged_in = bool(nous_status.get("logged_in"))
@@ -190,6 +202,26 @@ def show_status(args):
         print(f"    Refreshed:  {codex_last_refresh}")
     if codex_status.get("error") and not codex_logged_in:
         print(f"    Error:      {codex_status.get('error')}")
+
+    chatgpt_web_logged_in = bool(chatgpt_web_status.get("logged_in"))
+    print(
+        f"  {'ChatGPT Web':<12}  {check_mark(chatgpt_web_logged_in)} "
+        f"{'logged in' if chatgpt_web_logged_in else 'not logged in (run: hermes model)'}"
+    )
+    chatgpt_web_source = chatgpt_web_status.get("source")
+    if chatgpt_web_source:
+        print(f"    Source:     {chatgpt_web_source}")
+    chatgpt_web_mode = chatgpt_web_status.get("auth_mode")
+    if chatgpt_web_mode:
+        print(f"    Mode:       {chatgpt_web_mode}")
+    chatgpt_web_auth_file = chatgpt_web_status.get("auth_store")
+    if chatgpt_web_auth_file:
+        print(f"    Auth file:  {chatgpt_web_auth_file}")
+    chatgpt_web_last_refresh = _format_iso_timestamp(chatgpt_web_status.get("last_refresh"))
+    if chatgpt_web_status.get("last_refresh"):
+        print(f"    Refreshed:  {chatgpt_web_last_refresh}")
+    if chatgpt_web_status.get("error") and not chatgpt_web_logged_in:
+        print(f"    Error:      {chatgpt_web_status.get('error')}")
 
     qwen_logged_in = bool(qwen_status.get("logged_in"))
     print(
@@ -325,7 +357,25 @@ def show_status(args):
     print()
     print(color("◆ Gateway Service", Colors.CYAN, Colors.BOLD))
     
-    if sys.platform.startswith('linux'):
+    if _is_termux():
+        try:
+            from hermes_cli.gateway import find_gateway_pids
+            gateway_pids = find_gateway_pids()
+        except Exception:
+            gateway_pids = []
+        is_running = bool(gateway_pids)
+        print(f"  Status:       {check_mark(is_running)} {'running' if is_running else 'stopped'}")
+        print("  Manager:      Termux / manual process")
+        if gateway_pids:
+            rendered = ", ".join(str(pid) for pid in gateway_pids[:3])
+            if len(gateway_pids) > 3:
+                rendered += ", ..."
+            print(f"  PID(s):       {rendered}")
+        else:
+            print("  Start with:   hermes gateway")
+            print("  Note:         Android may stop background jobs when Termux is suspended")
+
+    elif sys.platform.startswith('linux'):
         try:
             from hermes_cli.gateway import get_service_name
             _gw_svc = get_service_name()
@@ -339,7 +389,7 @@ def show_status(args):
                 timeout=5
             )
             is_active = result.stdout.strip() == "active"
-        except subprocess.TimeoutExpired:
+        except (FileNotFoundError, subprocess.TimeoutExpired):
             is_active = False
         print(f"  Status:       {check_mark(is_active)} {'running' if is_active else 'stopped'}")
         print("  Manager:      systemd (user)")
