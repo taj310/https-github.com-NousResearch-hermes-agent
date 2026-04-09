@@ -182,6 +182,8 @@ class HubAdapter(BasePlatformAdapter):
                     self._ws_conn = await websockets.connect(
                         self._ws_url,
                         additional_headers=ws_headers or None,
+                        ping_interval=None,  # disable library pings — agent
+                        ping_timeout=None,   # processing blocks the event loop
                     )
 
                 # Auth handshake — Hub expects secret as first message
