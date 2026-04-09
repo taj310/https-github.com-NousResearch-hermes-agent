@@ -45,6 +45,7 @@ Usage:
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -513,12 +514,12 @@ def _session_browse_picker(sessions: list) -> Optional[str]:
             return None
 
 
-def _resolve_last_cli_session() -> Optional[str]:
-    """Look up the most recent CLI session ID from SQLite. Returns None if unavailable."""
+def _resolve_last_session(source: str = "cli") -> Optional[str]:
+    """Look up the most recent session ID for a source."""
     try:
         from hermes_state import SessionDB
         db = SessionDB()
-        sessions = db.search_sessions(source="cli", limit=1)
+        sessions = db.search_sessions(source=source, limit=1)
         db.close()
         if sessions:
             return sessions[0]["id"]
@@ -553,9 +554,136 @@ def _resolve_session_by_name_or_id(name_or_id: str) -> Optional[str]:
     return None
 
 
+def _print_tui_exit_summary(session_id: Optional[str]) -> None:
+    """Print a shell-visible epilogue after TUI exits."""
+    target = session_id or _resolve_last_session(source="tui")
+    if not target:
+        return
+
+    db = None
+    try:
+        from hermes_state import SessionDB
+        db = SessionDB()
+        session = db.get_session(target)
+        if not session:
+            return
+
+        title = db.get_session_title(target)
+        message_count = int(session.get("message_count") or 0)
+        input_tokens = int(session.get("input_tokens") or 0)
+        output_tokens = int(session.get("output_tokens") or 0)
+        cache_read_tokens = int(session.get("cache_read_tokens") or 0)
+        cache_write_tokens = int(session.get("cache_write_tokens") or 0)
+        reasoning_tokens = int(session.get("reasoning_tokens") or 0)
+        total_tokens = (
+            input_tokens
+            + output_tokens
+            + cache_read_tokens
+            + cache_write_tokens
+            + reasoning_tokens
+        )
+    except Exception:
+        return
+    finally:
+        if db is not None:
+            db.close()
+
+    print()
+    print("Resume this session with:")
+    print(f"  hermes --tui --resume {target}")
+    if title:
+        print(f"  hermes --tui -c \"{title}\"")
+    print()
+    print(f"Session:        {target}")
+    if title:
+        print(f"Title:          {title}")
+    print(f"Messages:       {message_count}")
+    print(
+        "Tokens:         "
+        f"{total_tokens} (in {input_tokens}, out {output_tokens}, "
+        f"cache {cache_read_tokens + cache_write_tokens}, reasoning {reasoning_tokens})"
+    )
+
+
+def _find_bundled_tui() -> Optional[Path]:
+    """Find a bundled copy of the TUI.
+    Does *not* read from the `npm run build` dist dir,
+    as this would be a footgun when developing
+    """
+    bundled_tui_dir = os.environ.get("HERMES_TUI_DIR")
+    if bundled_tui_dir and (Path(bundled_tui_dir) / "dist" / "entry.js").exists():
+        return Path(bundled_tui_dir)
+    return None
+
+def _make_tui_argv(tui_dir: Path) -> tuple[list[str], Path]:
+    """Gets argv to run tui + the working directory. Will npm install deps in dev mode."""
+    def _node_bin(bin: str)-> str:
+        path = shutil.which(bin)
+        if not path:
+            print(f"{bin} not found — install Node.js to use the TUI.")
+            sys.exit(1)
+        return path
+
+    # use prebuilt TUI if it exists
+    bundled = _find_bundled_tui()
+    if bundled:
+        node = _node_bin("node")
+        return [node, str(bundled / "dist" / "entry.js")], bundled
+
+    # dev mode - run via tsx
+
+    # install deps if needed
+    if not (tui_dir / "node_modules").exists():
+        npm = _node_bin("npm")
+        print("Installing TUI dependencies…")
+        result = subprocess.run(
+            [npm, "install", "--silent", "--no-fund", "--no-audit", "--progress=false"],
+            cwd=str(tui_dir),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if result.returncode != 0:
+            err = (result.stderr or "").strip()
+            preview = "\n".join(err.splitlines()[-30:])
+            print("npm install failed.")
+            if preview:
+                print(preview)
+            sys.exit(1)
+
+    tsx = tui_dir / "node_modules" / ".bin" / "tsx"
+    if tsx.exists():
+        return [str(tsx), "src/entry.tsx"], tui_dir
+
+    npm = _node_bin("npm")
+    return [npm, "start"], tui_dir
+
+def _launch_tui(resume_session_id: Optional[str] = None):
+    """Replace current process with the Ink TUI."""
+    tui_dir = PROJECT_ROOT / "ui-tui"
+
+    env = os.environ.copy()
+    env["HERMES_ROOT"] = os.environ.get("HERMES_ROOT", os.getcwd())
+    if resume_session_id:
+        env["HERMES_TUI_RESUME"] = resume_session_id
+
+    argv, cwd = _make_tui_argv(tui_dir)
+    try:
+        code = subprocess.call(argv, cwd=str(cwd), env=env)
+    except KeyboardInterrupt:
+        code = 130
+
+    if code in (0, 130):
+        _print_tui_exit_summary(resume_session_id)
+
+    sys.exit(code)
+
+
 def cmd_chat(args):
     """Run interactive chat CLI."""
-    # Resolve --continue into --resume with the latest CLI session or by name
+    use_tui = getattr(args, "tui", False) or os.environ.get("HERMES_TUI") == "1"
+
+    # Resolve --continue into --resume with the latest session or by name
     continue_val = getattr(args, "continue_last", None)
     if continue_val and not getattr(args, "resume", None):
         if isinstance(continue_val, str):
@@ -569,11 +697,15 @@ def cmd_chat(args):
                 sys.exit(1)
         else:
             # -c with no argument — continue the most recent session
-            last_id = _resolve_last_cli_session()
+            source = "tui" if use_tui else "cli"
+            last_id = _resolve_last_session(source=source)
+            if not last_id and source == "tui":
+                last_id = _resolve_last_session(source="cli")
             if last_id:
                 args.resume = last_id
             else:
-                print("No previous CLI session found to continue.")
+                kind = "TUI" if use_tui else "CLI"
+                print(f"No previous {kind} session found to continue.")
                 sys.exit(1)
 
     # Resolve --resume by title if it's not a direct session ID
@@ -584,6 +716,9 @@ def cmd_chat(args):
             args.resume = resolved
         # If resolution fails, keep the original value — _init_agent will
         # report "Session not found" with the original input
+
+    if use_tui:
+        _launch_tui(getattr(args, "resume", None))
 
     # First-run guard: check if any provider is configured before launching
     if not _has_any_provider_configured():
@@ -4276,6 +4411,12 @@ For more help on a command:
         default=False,
         help="Include the session ID in the agent's system prompt"
     )
+    parser.add_argument(
+        "--tui",
+        action="store_true",
+        default=False,
+        help="Launch the Ink-based terminal UI instead of the classic REPL"
+    )
     
     subparsers = parser.add_subparsers(dest="command", help="Command to run")
     
@@ -4371,6 +4512,12 @@ For more help on a command:
         "--source",
         default=None,
         help="Session source tag for filtering (default: cli). Use 'tool' for third-party integrations that should not appear in user session lists."
+    )
+    chat_parser.add_argument(
+        "--tui",
+        action="store_true",
+        default=False,
+        help="Launch the Ink-based terminal UI instead of the classic REPL"
     )
     chat_parser.set_defaults(func=cmd_chat)
 
@@ -5628,27 +5775,20 @@ Examples:
     # Handle top-level --resume / --continue as shortcut to chat
     if (args.resume or args.continue_last) and args.command is None:
         args.command = "chat"
-        args.query = None
-        args.model = None
-        args.provider = None
-        args.toolsets = None
-        args.verbose = False
-        if not hasattr(args, "worktree"):
-            args.worktree = False
+        for attr, default in [("query", None), ("model", None), ("provider", None),
+                              ("toolsets", None), ("verbose", False), ("worktree", False)]:
+            if not hasattr(args, attr):
+                setattr(args, attr, default)
         cmd_chat(args)
         return
     
     # Default to chat if no command specified
     if args.command is None:
-        args.query = None
-        args.model = None
-        args.provider = None
-        args.toolsets = None
-        args.verbose = False
-        args.resume = None
-        args.continue_last = None
-        if not hasattr(args, "worktree"):
-            args.worktree = False
+        for attr, default in [("query", None), ("model", None), ("provider", None),
+                              ("toolsets", None), ("verbose", False), ("resume", None),
+                              ("continue_last", None), ("worktree", False)]:
+            if not hasattr(args, attr):
+                setattr(args, attr, default)
         cmd_chat(args)
         return
     
