@@ -13,6 +13,7 @@ Available tools:
 - web_crawl_tool: Crawl websites with specific instructions
 
 Backend compatibility:
+- CRW/fastCRW: https://fastcrw.com (search, extract, crawl; cloud or self-hosted single binary)
 - Exa: https://exa.ai (search, extract)
 - Firecrawl: https://docs.firecrawl.dev/introduction (search, extract, crawl; direct or derived firecrawl-gateway.<domain> for Nous Subscribers)
 - Parallel: https://docs.parallel.ai (search, extract)
@@ -88,7 +89,7 @@ def _get_backend() -> str:
     keys manually without running setup.
     """
     configured = (_load_web_config().get("backend") or "").lower().strip()
-    if configured in ("parallel", "firecrawl", "tavily", "exa"):
+    if configured in ("parallel", "firecrawl", "tavily", "exa", "crw"):
         return configured
 
     # Fallback for manual / legacy config — pick the highest-priority
@@ -96,6 +97,7 @@ def _get_backend() -> str:
     # tool gateway is configured for Nous subscribers.
     backend_candidates = (
         ("firecrawl", _has_env("FIRECRAWL_API_KEY") or _has_env("FIRECRAWL_API_URL") or _is_tool_gateway_ready()),
+        ("crw", _has_env("CRW_API_KEY") or _has_env("CRW_API_URL")),
         ("parallel", _has_env("PARALLEL_API_KEY")),
         ("tavily", _has_env("TAVILY_API_KEY")),
         ("exa", _has_env("EXA_API_KEY")),
@@ -117,6 +119,8 @@ def _is_backend_available(backend: str) -> bool:
         return check_firecrawl_api_key()
     if backend == "tavily":
         return _has_env("TAVILY_API_KEY")
+    if backend == "crw":
+        return _has_env("CRW_API_KEY") or _has_env("CRW_API_URL")
     return False
 
 # ─── Firecrawl Client ────────────────────────────────────────────────────────
@@ -189,6 +193,8 @@ def _web_requires_env() -> list[str]:
         "TAVILY_API_KEY",
         "FIRECRAWL_API_KEY",
         "FIRECRAWL_API_URL",
+        "CRW_API_KEY",
+        "CRW_API_URL",
     ]
     if managed_nous_tools_enabled():
         requires.extend(
@@ -359,6 +365,73 @@ def _normalize_tavily_documents(response: dict, fallback_url: str = "") -> List[
             "metadata": {"sourceURL": url_str},
         })
     return documents
+
+
+# ─── fastCRW Client ──────────────────────────────────────────────────────────
+
+_CRW_DEFAULT_URL = "https://fastcrw.com/api"
+
+
+def _crw_request(method: str, endpoint: str, payload: dict = None, timeout: int = 60) -> dict:
+    """Send a request to the fastCRW API.
+
+    Auth is provided via Bearer token in the Authorization header.
+    Uses ``CRW_API_URL`` (self-hosted) or falls back to the cloud API.
+    ``CRW_API_KEY`` is optional for self-hosted instances without auth.
+    """
+    api_url = os.getenv("CRW_API_URL", "").strip().rstrip("/") or _CRW_DEFAULT_URL
+    api_key = os.getenv("CRW_API_KEY", "").strip()
+
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    url = f"{api_url}/{endpoint.lstrip('/')}"
+    logger.info("fastCRW %s %s", method.upper(), url)
+
+    if method.upper() == "GET":
+        response = httpx.get(url, headers=headers, timeout=timeout)
+    else:
+        response = httpx.post(url, json=payload or {}, headers=headers, timeout=timeout)
+
+    response.raise_for_status()
+    return response.json()
+
+
+def _normalize_crw_search_results(response: dict) -> dict:
+    """Normalize fastCRW ``/v1/search`` response to standard web search format.
+
+    fastCRW returns ``{success, data: [{url, title, description, ...}]}``.
+    We map to ``{success, data: {web: [{title, url, description, position}]}}``.
+    """
+    web_results = []
+    for i, result in enumerate(response.get("data") or []):
+        web_results.append({
+            "title": result.get("title", ""),
+            "url": result.get("url", ""),
+            "description": result.get("description", ""),
+            "position": i + 1,
+        })
+    return {"success": True, "data": {"web": web_results}}
+
+
+def _normalize_crw_scrape_result(response: dict, fallback_url: str) -> dict:
+    """Normalize fastCRW ``/v1/scrape`` response to standard document format.
+
+    fastCRW returns ``{success, data: {markdown, html, metadata: {title, sourceURL, ...}}}``.
+    """
+    data = response.get("data") or {}
+    metadata = data.get("metadata") or {}
+    if not isinstance(metadata, dict):
+        metadata = {}
+    content = data.get("markdown", "") or data.get("html", "") or data.get("plainText", "")
+    return {
+        "url": metadata.get("sourceURL", fallback_url),
+        "title": metadata.get("title", ""),
+        "content": content,
+        "raw_content": content,
+        "metadata": metadata,
+    }
 
 
 def _to_plain_object(value: Any) -> Any:
@@ -1117,6 +1190,20 @@ def web_search_tool(query: str, limit: int = 5) -> str:
             _debug.save()
             return result_json
 
+        if backend == "crw":
+            logger.info("fastCRW search: '%s' (limit: %d)", query, limit)
+            raw = _crw_request("POST", "v1/search", {
+                "query": query,
+                "limit": min(limit, 100),
+            })
+            response_data = _normalize_crw_search_results(raw)
+            debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
+            result_json = json.dumps(response_data, indent=2, ensure_ascii=False)
+            debug_call_data["final_response_size"] = len(result_json)
+            _debug.log_call("web_search_tool", debug_call_data)
+            _debug.save()
+            return result_json
+
         logger.info("Searching the web for: '%s' (limit: %d)", query, limit)
 
         response = _get_firecrawl_client().search(
@@ -1249,6 +1336,66 @@ async def web_extract_tool(
                     "include_images": False,
                 })
                 results = _normalize_tavily_documents(raw, fallback_url=safe_urls[0] if safe_urls else "")
+            elif backend == "crw":
+                # ── fastCRW extraction ──
+                results: List[Dict[str, Any]] = []
+                from tools.interrupt import is_interrupted as _is_interrupted
+                for url in safe_urls:
+                    if _is_interrupted():
+                        results.append({"url": url, "error": "Interrupted", "title": ""})
+                        continue
+
+                    # Website policy check — block before fetching
+                    blocked = check_website_access(url)
+                    if blocked:
+                        logger.info("Blocked web_extract for %s by rule %s", blocked["host"], blocked["rule"])
+                        results.append({
+                            "url": url, "title": "", "content": "",
+                            "error": blocked["message"],
+                            "blocked_by_policy": {"host": blocked["host"], "rule": blocked["rule"], "source": blocked["source"]},
+                        })
+                        continue
+
+                    try:
+                        logger.info("fastCRW scraping: %s", url)
+                        try:
+                            scrape_raw = await asyncio.wait_for(
+                                asyncio.to_thread(
+                                    _crw_request, "POST", "v1/scrape",
+                                    {"url": url, "formats": ["markdown", "html"]},
+                                ),
+                                timeout=60,
+                            )
+                        except asyncio.TimeoutError:
+                            logger.warning("fastCRW scrape timed out for %s", url)
+                            results.append({
+                                "url": url, "title": "", "content": "",
+                                "error": "Scrape timed out after 60s — page may be too large or unresponsive. Try browser_navigate instead.",
+                            })
+                            continue
+
+                        doc = _normalize_crw_scrape_result(scrape_raw, url)
+
+                        # Re-check final URL after redirect
+                        final_url = doc.get("url", url)
+                        final_blocked = check_website_access(final_url)
+                        if final_blocked:
+                            logger.info("Blocked redirected web_extract for %s by rule %s", final_blocked["host"], final_blocked["rule"])
+                            results.append({
+                                "url": final_url, "title": doc.get("title", ""), "content": "", "raw_content": "",
+                                "error": final_blocked["message"],
+                                "blocked_by_policy": {"host": final_blocked["host"], "rule": final_blocked["rule"], "source": final_blocked["source"]},
+                            })
+                            continue
+
+                        results.append(doc)
+
+                    except Exception as scrape_err:
+                        logger.debug("fastCRW scrape failed for %s: %s", url, scrape_err)
+                        results.append({
+                            "url": url, "title": "", "content": "", "raw_content": "",
+                            "error": str(scrape_err),
+                        })
             else:
                 # ── Firecrawl extraction ──
                 # Determine requested formats for Firecrawl v2
@@ -1624,6 +1771,122 @@ async def web_crawl_tool(
             _debug.save()
             return cleaned_result
 
+        # ── fastCRW crawl ──
+        if backend == "crw":
+            if not url.startswith(('http://', 'https://')):
+                url = f'https://{url}'
+
+            if not is_safe_url(url):
+                return json.dumps({"results": [{"url": url, "title": "", "content": "",
+                    "error": "Blocked: URL targets a private or internal network address"}]}, ensure_ascii=False)
+
+            blocked = check_website_access(url)
+            if blocked:
+                logger.info("Blocked web_crawl for %s by rule %s", blocked["host"], blocked["rule"])
+                return json.dumps({"results": [{"url": url, "title": "", "content": "", "error": blocked["message"],
+                    "blocked_by_policy": {"host": blocked["host"], "rule": blocked["rule"], "source": blocked["source"]}}]}, ensure_ascii=False)
+
+            from tools.interrupt import is_interrupted as _is_int
+            if _is_int():
+                return tool_error("Interrupted", success=False)
+
+            logger.info("fastCRW crawl: %s (depth=%s)", url, depth)
+            start_resp = await asyncio.to_thread(
+                _crw_request, "POST", "v1/crawl",
+                {"url": url, "maxDepth": 2 if depth == "basic" else 5, "maxPages": 5 if depth == "basic" else 20},
+            )
+            job_id = start_resp.get("id", "")
+
+            if not job_id:
+                return tool_error("fastCRW crawl failed: no job ID returned")
+
+            # Poll for completion (max 5 minutes)
+            status = ""
+            status_resp: dict = {}
+            for _ in range(60):
+                await asyncio.sleep(5)
+                if _is_int():
+                    return tool_error("Interrupted", success=False)
+                try:
+                    status_resp = await asyncio.to_thread(
+                        _crw_request, "GET", f"v1/crawl/{job_id}", timeout=30,
+                    )
+                except Exception as poll_err:
+                    logger.debug("fastCRW crawl poll error: %s", poll_err)
+                    continue
+                status = status_resp.get("status", "")
+                if status in ("completed", "failed"):
+                    break
+
+            if status not in ("completed", "failed"):
+                return tool_error("fastCRW crawl timed out after 5 minutes")
+            if status == "failed":
+                return tool_error(f"fastCRW crawl failed: {status_resp.get('error', 'unknown')}")
+
+            # Normalize crawl results
+            crawl_data = status_resp.get("data", [])
+            results = []
+            for page in crawl_data:
+                page_content = page.get("markdown", "") or page.get("html", "")
+                page_meta = page.get("metadata", {})
+                if not isinstance(page_meta, dict):
+                    page_meta = {}
+                results.append({
+                    "url": page_meta.get("sourceURL", url),
+                    "title": page_meta.get("title", ""),
+                    "content": page_content,
+                    "raw_content": page_content,
+                })
+
+            response = {"results": results}
+            pages_crawled = len(results)
+            logger.info("Crawled %d pages", pages_crawled)
+            debug_call_data["pages_crawled"] = pages_crawled
+            debug_call_data["original_response_size"] = len(json.dumps(response))
+
+            # Process each result with LLM if enabled
+            if use_llm_processing and auxiliary_available:
+                logger.info("Processing crawled content with LLM (parallel)...")
+                debug_call_data["processing_applied"].append("llm_processing")
+
+                async def _process_crw_crawl(result):
+                    page_url = result.get('url', 'Unknown URL')
+                    title = result.get('title', '')
+                    content = result.get('content', '')
+                    if not content:
+                        return result, None, "no_content"
+                    original_size = len(content)
+                    processed = await process_content_with_llm(content, page_url, title, effective_model, min_length)
+                    if processed:
+                        result['raw_content'] = content
+                        result['content'] = processed
+                        metrics = {"url": page_url, "original_size": original_size, "processed_size": len(processed),
+                                   "compression_ratio": len(processed) / original_size if original_size else 1.0, "model_used": effective_model}
+                        return result, metrics, "processed"
+                    metrics = {"url": page_url, "original_size": original_size, "processed_size": original_size,
+                               "compression_ratio": 1.0, "model_used": None, "reason": "content_too_short"}
+                    return result, metrics, "too_short"
+
+                tasks = [_process_crw_crawl(r) for r in response.get('results', [])]
+                processed_results = await asyncio.gather(*tasks)
+                for result, metrics, status in processed_results:
+                    if status == "processed":
+                        debug_call_data["compression_metrics"].append(metrics)
+                        debug_call_data["pages_processed_with_llm"] += 1
+
+            if use_llm_processing and not auxiliary_available:
+                logger.warning("LLM processing requested but no auxiliary model available, returning raw content")
+                debug_call_data["processing_applied"].append("llm_processing_unavailable")
+
+            trimmed_results = [{"url": r.get("url", ""), "title": r.get("title", ""), "content": r.get("content", ""), "error": r.get("error"),
+                **({  "blocked_by_policy": r["blocked_by_policy"]} if "blocked_by_policy" in r else {})} for r in response.get("results", [])]
+            result_json = json.dumps({"results": trimmed_results}, indent=2, ensure_ascii=False)
+            cleaned_result = clean_base64_images(result_json)
+            debug_call_data["final_response_size"] = len(cleaned_result)
+            _debug.log_call("web_crawl_tool", debug_call_data)
+            _debug.save()
+            return cleaned_result
+
         # web_crawl requires Firecrawl or the Firecrawl tool-gateway — Parallel has no crawl API
         if not check_firecrawl_api_key():
             return json.dumps({
@@ -1919,9 +2182,9 @@ def check_firecrawl_api_key() -> bool:
 def check_web_api_key() -> bool:
     """Check whether the configured web backend is available."""
     configured = _load_web_config().get("backend", "").lower().strip()
-    if configured in ("exa", "parallel", "firecrawl", "tavily"):
+    if configured in ("exa", "parallel", "firecrawl", "tavily", "crw"):
         return _is_backend_available(configured)
-    return any(_is_backend_available(backend) for backend in ("exa", "parallel", "firecrawl", "tavily"))
+    return any(_is_backend_available(backend) for backend in ("exa", "parallel", "firecrawl", "tavily", "crw"))
 
 
 def check_auxiliary_model() -> bool:
@@ -1959,6 +2222,12 @@ if __name__ == "__main__":
             print("   Using Parallel API (https://parallel.ai)")
         elif backend == "tavily":
             print("   Using Tavily API (https://tavily.com)")
+        elif backend == "crw":
+            crw_url = os.getenv("CRW_API_URL", "").strip().rstrip("/")
+            if crw_url:
+                print(f"   Using self-hosted fastCRW: {crw_url}")
+            else:
+                print("   Using fastCRW cloud API (fastcrw.com)")
         else:
             if firecrawl_url_available:
                 print(f"   Using self-hosted Firecrawl: {os.getenv('FIRECRAWL_API_URL').strip().rstrip('/')}")
@@ -1971,7 +2240,7 @@ if __name__ == "__main__":
     else:
         print("❌ No web search backend configured")
         print(
-            "Set EXA_API_KEY, PARALLEL_API_KEY, TAVILY_API_KEY, FIRECRAWL_API_KEY, FIRECRAWL_API_URL"
+            "Set EXA_API_KEY, PARALLEL_API_KEY, TAVILY_API_KEY, CRW_API_KEY, CRW_API_URL, FIRECRAWL_API_KEY, FIRECRAWL_API_URL"
             f"{_firecrawl_backend_help_suffix()}"
         )
 

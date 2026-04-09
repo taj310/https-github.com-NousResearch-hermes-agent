@@ -230,6 +230,22 @@ TOOL_CATEGORIES = {
                 ],
             },
             {
+                "name": "fastCRW Cloud",
+                "tag": "Fastest AI web scraper - search, extract, and crawl",
+                "web_backend": "crw",
+                "env_vars": [
+                    {"key": "CRW_API_KEY", "prompt": "fastCRW API key", "url": "https://fastcrw.com"},
+                ],
+            },
+            {
+                "name": "fastCRW Self-Hosted",
+                "tag": "Free - single binary, 6MB RAM, zero config",
+                "web_backend": "crw",
+                "env_vars": [
+                    {"key": "CRW_API_URL", "prompt": "Your CRW instance URL (e.g., http://localhost:3000)"},
+                ],
+            },
+            {
                 "name": "Firecrawl Self-Hosted",
                 "tag": "Free - run your own instance",
                 "web_backend": "firecrawl",
