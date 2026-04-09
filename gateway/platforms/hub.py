@@ -46,6 +46,7 @@ class HubAdapter(BasePlatformAdapter):
         super().__init__(config, Platform.HUB)
         self._agent_id = config.extra.get("agent_id", "")
         self._agent_secret = config.extra.get("agent_secret", "")
+        self._proxy_token = config.extra.get("proxy_token", "")
         self._ws_url = config.extra.get(
             "ws_url",
             f"wss://admin.slate.ceo/oc/brain/agents/{self._agent_id}/ws"
@@ -67,7 +68,10 @@ class HubAdapter(BasePlatformAdapter):
     async def connect(self) -> bool:
         """Spawn WebSocket runner, wait up to 30s for connection."""
         import httpx
-        self._http_client = httpx.AsyncClient(timeout=30.0)
+        http_headers = {"X-Agent-ID": self._agent_id}
+        if self._proxy_token:
+            http_headers["X-Proxy-Token"] = self._proxy_token
+        self._http_client = httpx.AsyncClient(timeout=30.0, headers=http_headers)
         self._should_reconnect = True
         self._reconnect_delay = INITIAL_RECONNECT_DELAY
         self._reader_task = asyncio.create_task(self._run_ws())
@@ -171,8 +175,14 @@ class HubAdapter(BasePlatformAdapter):
         while self._should_reconnect:
             try:
                 logger.info("[Hub] Connecting to %s", self._ws_url)
+                ws_headers = {}
+                if self._proxy_token:
+                    ws_headers["X-Proxy-Token"] = self._proxy_token
                 async with self._ws_lock:
-                    self._ws_conn = await wsc.connect(self._ws_url)
+                    self._ws_conn = await wsc.connect(
+                        self._ws_url,
+                        additional_headers=ws_headers or None,
+                    )
 
                 # Auth handshake — Hub expects secret as first message
                 await self._ws_conn.send(json.dumps({
@@ -320,8 +330,15 @@ class HubAdapter(BasePlatformAdapter):
         agent_id = chat_id[4:] if chat_id.startswith("hub:") else chat_id
         try:
             import httpx
-            client = self._http_client or httpx.AsyncClient(timeout=10.0)
-            close_after = self._http_client is None
+            if self._http_client:
+                client = self._http_client
+                close_after = False
+            else:
+                headers = {"X-Agent-ID": self._agent_id}
+                if self._proxy_token:
+                    headers["X-Proxy-Token"] = self._proxy_token
+                client = httpx.AsyncClient(timeout=10.0, headers=headers)
+                close_after = True
             try:
                 resp = await client.get(f"{self._api_base}/agents/{agent_id}")
                 if resp.status_code == 200:
