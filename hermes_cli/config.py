@@ -459,6 +459,16 @@ DEFAULT_CONFIG = {
         "max_ms": 2500,
     },
     
+    # Context engine -- controls how the context window is managed when
+    # approaching the model's token limit.
+    # "compressor" = built-in lossy summarization (default).
+    # Set to a plugin name to activate an alternative engine (e.g. "lcm"
+    # for Lossless Context Management).  The engine must be installed as
+    # a plugin in plugins/context_engine/<name>/ or ~/.hermes/plugins/.
+    "context": {
+        "engine": "compressor",
+    },
+
     # Persistent memory -- bounded curated memory injected into system prompt
     "memory": {
         "memory_enabled": True,
@@ -566,6 +576,18 @@ DEFAULT_CONFIG = {
         "level": "INFO",       # Minimum level for agent.log: DEBUG, INFO, WARNING
         "max_size_mb": 5,      # Max size per log file before rotation
         "backup_count": 3,     # Number of rotated backup files to keep
+    },
+
+    # LCM (Lossless Context Management) engine settings.
+    # Only used when context.engine is set to "lcm".
+    # Three-layer memory: L1 Hot (LLM summarization), L2 Warm (DAM), L3 Cold (HRR).
+    "lcm": {
+        "enabled": True,
+        "tau_soft": 0.50,           # Soft threshold — trigger async compaction
+        "tau_hard": 0.85,           # Hard threshold — trigger blocking compaction
+        "deterministic_target": 512,
+        "protect_last_n": 4,
+        "summary_model": "",        # Empty = use main configured model
     },
 
     # Config schema version - bump this when adding new required fields
@@ -1396,7 +1418,7 @@ _KNOWN_ROOT_KEYS = {
     "_config_version", "model", "providers", "fallback_model",
     "fallback_providers", "credential_pool_strategies", "toolsets",
     "agent", "terminal", "display", "compression", "delegation",
-    "auxiliary", "custom_providers", "memory", "gateway",
+    "auxiliary", "custom_providers", "context", "memory", "gateway",
 }
 
 # Valid fields inside a custom_providers list entry
