@@ -170,7 +170,7 @@ class HubAdapter(BasePlatformAdapter):
 
     async def _run_ws(self) -> None:
         """WebSocket runner with automatic reconnect."""
-        import websockets.client as wsc
+        import websockets
 
         while self._should_reconnect:
             try:
@@ -179,7 +179,7 @@ class HubAdapter(BasePlatformAdapter):
                 if self._proxy_token:
                     ws_headers["X-Proxy-Token"] = self._proxy_token
                 async with self._ws_lock:
-                    self._ws_conn = await wsc.connect(
+                    self._ws_conn = await websockets.connect(
                         self._ws_url,
                         additional_headers=ws_headers or None,
                     )
