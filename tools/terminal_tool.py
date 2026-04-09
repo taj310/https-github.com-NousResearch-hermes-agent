@@ -1389,9 +1389,13 @@ def terminal_tool(
                     _gw_platform = os.getenv("HERMES_SESSION_PLATFORM", "")
                     if _gw_platform and not check_interval:
                         _gw_chat_id = os.getenv("HERMES_SESSION_CHAT_ID", "")
+                        _gw_user_id = os.getenv("HERMES_SESSION_USER_ID", "")
+                        _gw_user_name = os.getenv("HERMES_SESSION_USER_NAME", "")
                         _gw_thread_id = os.getenv("HERMES_SESSION_THREAD_ID", "")
                         proc_session.watcher_platform = _gw_platform
                         proc_session.watcher_chat_id = _gw_chat_id
+                        proc_session.watcher_user_id = _gw_user_id
+                        proc_session.watcher_user_name = _gw_user_name
                         proc_session.watcher_thread_id = _gw_thread_id
                         proc_session.watcher_interval = 5
                         process_registry.pending_watchers.append({
@@ -1400,6 +1404,8 @@ def terminal_tool(
                             "session_key": session_key,
                             "platform": _gw_platform,
                             "chat_id": _gw_chat_id,
+                            "user_id": _gw_user_id,
+                            "user_name": _gw_user_name,
                             "thread_id": _gw_thread_id,
                             "notify_on_complete": True,
                         })
@@ -1413,11 +1419,15 @@ def terminal_tool(
                         )
                     watcher_platform = os.getenv("HERMES_SESSION_PLATFORM", "")
                     watcher_chat_id = os.getenv("HERMES_SESSION_CHAT_ID", "")
+                    watcher_user_id = os.getenv("HERMES_SESSION_USER_ID", "")
+                    watcher_user_name = os.getenv("HERMES_SESSION_USER_NAME", "")
                     watcher_thread_id = os.getenv("HERMES_SESSION_THREAD_ID", "")
 
                     # Store on session for checkpoint persistence
                     proc_session.watcher_platform = watcher_platform
                     proc_session.watcher_chat_id = watcher_chat_id
+                    proc_session.watcher_user_id = watcher_user_id
+                    proc_session.watcher_user_name = watcher_user_name
                     proc_session.watcher_thread_id = watcher_thread_id
                     proc_session.watcher_interval = effective_interval
 
